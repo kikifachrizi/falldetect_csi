@@ -1,0 +1,23 @@
+# pihak ketiga (esp-idf, esp-csi, csi_research) — clone sendiri, lihat README
+src/
+# data rekaman & hasil
+data/
+*.pcap
+*.mkv
+*.csv
+# build ESP-IDF
+**/build/
+**/managed_components/
+**/sdkconfig
+**/sdkconfig.old
+# rahasia
+**/sdkconfig.secrets
+*.code
+*token*
+!pipeline/rx/set-cf-token
+.env
+# editor / python
+.vscode/
+__pycache__/
+*.pyc
+.venv/

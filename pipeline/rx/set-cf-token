@@ -1,0 +1,8 @@
+#!/bin/bash
+# Paste the line copied from the Cloudflare dashboard; the token is its last word.
+read -r -p "Tempel baris dari dashboard Cloudflare lalu Enter: " line
+tok=$(awk '{print $NF}' <<<"$line")
+[ ${#tok} -gt 100 ] || { echo "Token terlalu pendek, batal."; exit 1; }
+umask 077; printf '%s\n' "$tok" > /etc/cloudflared/token
+systemctl daemon-reload; systemctl enable --now cloudflared; sleep 6
+journalctl -u cloudflared -n 30 --no-pager | grep -c "Registered tunnel connection" | xargs echo "koneksi terdaftar:"

@@ -1,0 +1,4 @@
+# firstrx: /etc/chrony/sources.d/host-lan.sources
+server 192.168.51.1 iburst prefer minpoll 4 maxpoll 6
+# secondrx: /etc/chrony/sources.d/host-lan.sources
+# server 192.168.52.1 iburst prefer minpoll 4 maxpoll 6

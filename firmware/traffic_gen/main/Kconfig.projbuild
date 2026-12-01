@@ -1,0 +1,14 @@
+menu "traffic_gen"
+    config TG_RATE_HZ
+        int "Laju kirim (paket/detik)"
+        range 1 1000
+        default 100
+    config TG_PORT
+        int "Port UDP tujuan"
+        default 5600
+        help
+            Bukan 5500 (port itu dipakai nexmon untuk keluaran CSI di RX).
+    config TG_DEST_IP
+        string "IP tujuan (kosong = broadcast subnet, mis. 192.168.0.255)"
+        default ""
+endmenu

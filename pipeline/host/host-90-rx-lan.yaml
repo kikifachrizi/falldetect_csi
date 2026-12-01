@@ -1,0 +1,17 @@
+# RX LAN links (2026-11-29, option A): host eth0 <-> RX2 secondrx, host USB-Ethernet (enx*) <-> RX1 firstrx
+# Point-to-point, no DHCP, no default route (host internet stays on wlan0).
+network:
+  version: 2
+  ethernets:
+    eth0:
+      dhcp4: false
+      dhcp6: false
+      addresses: [192.168.52.1/24]
+      optional: true
+    rxlan1:
+      match:
+        name: "enx*"
+      dhcp4: false
+      dhcp6: false
+      addresses: [192.168.51.1/24]
+      optional: true

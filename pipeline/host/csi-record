@@ -1,0 +1,60 @@
+#!/bin/bash
+# csi-record — record CSI from RX1+RX2 (over LAN) + webcam GT video on the host, all into one session folder.
+# usage: csi-record <session_name> [duration_s=60] [chanspec=36/20] [router_mac=58:04:4F:07:E9:7E] [--keep-csi]
+#   e.g. csi-record P1_jatuh_depan_01 30
+# Output: ~/csi_data/<YYYYmmdd_HHMMSS>_<session>/{firstrx.pcap, secondrx.pcap, webcam.mkv, meta.json, record.log}
+# Nothing is stored on the RX SD cards: tcpdump streams to the host through SSH over the LAN.
+# Clocks: RX1/RX2 sync to the host via chrony (LAN), so pcap and video timestamps share one time base.
+set -u
+SESSION=${1:?session name}; DUR=${2:-60}; CH=${3:-36/20}; MAC=${4:-58:04:4F:07:E9:7E}; KEEP=${5:-}
+RXS=(firstrx secondrx)
+CAM=${CSI_CAM:-/dev/video0}; CAM_SIZE=${CSI_CAM_SIZE:-1280x720}; CAM_FPS=${CSI_CAM_FPS:-30}
+OUT="$HOME/csi_data/$(date +%Y%m%d_%H%M%S)_${SESSION}"; mkdir -p "$OUT"; LOG="$OUT/record.log"
+log(){ echo "[$(date +%H:%M:%S.%3N)] $*" | tee -a "$LOG"; }
+PIDS=()
+cleanup(){
+  log "stopping"
+  for p in "${PIDS[@]}"; do kill -INT "$p" 2>/dev/null; done
+  sleep 2
+  for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done
+  for rx in "${RXS[@]}"; do ssh -o BatchMode=yes "$rx" 'sudo pkill -INT -f "tcpdump -i wlan0 -U -w - dst port 5500"' 2>/dev/null; done
+  if [ "$KEEP" != "--keep-csi" ]; then
+    for rx in "${RXS[@]}"; do ssh -o BatchMode=yes "$rx" 'sudo /usr/local/sbin/csi-off' 2>&1 | grep -v setlocale >>"$LOG" & done; wait
+  fi
+  T1=$(date +%s.%N)
+  for rx in "${RXS[@]}"; do n=$(tcpdump -r "$OUT/$rx.pcap" 2>/dev/null | wc -l); log "$rx: $n CSI packets ($(du -h "$OUT/$rx.pcap" | cut -f1))"; done
+  [ -f "$OUT/webcam.mkv" ] && log "webcam: $(du -h "$OUT/webcam.mkv" | cut -f1)"
+  python3 - "$OUT/meta.json" "$T1" <<'EOF'
+import json,sys; p=sys.argv[1]; m=json.load(open(p)); m["t_stop_epoch"]=float(sys.argv[2]); json.dump(m,open(p,"w"),indent=2)
+EOF
+  log "saved to $OUT"; exit 0
+}
+trap cleanup INT TERM
+
+log "session=$SESSION dur=${DUR}s chanspec=$CH mac=$MAC"
+for rx in "${RXS[@]}"; do
+  ssh -o BatchMode=yes -o ConnectTimeout=5 "$rx" true 2>/dev/null || { log "ERROR: $rx not reachable over LAN"; exit 1; }
+  log "$rx clock: $(ssh -o BatchMode=yes "$rx" "chronyc tracking | awk '/System time/{print \$4, \$5, \$6}'" 2>/dev/null)"
+done
+for rx in "${RXS[@]}"; do ssh -o BatchMode=yes "$rx" "sudo /usr/local/sbin/csi-on $CH $MAC" 2>&1 | grep -v setlocale >>"$LOG" & done; wait
+[ "$(grep -c "CSI mode ON" "$LOG")" -ge ${#RXS[@]} ] || { log "ERROR: csi-on failed on some RX"; cleanup; }
+
+T0=$(date +%s.%N)
+for rx in "${RXS[@]}"; do
+  ssh -o BatchMode=yes "$rx" "sudo tcpdump -i wlan0 -U -w - dst port 5500 2>/dev/null" > "$OUT/$rx.pcap" &
+  PIDS+=($!)
+done
+if [ -e "$CAM" ]; then
+  ffmpeg -hide_banner -loglevel error -f v4l2 -input_format mjpeg -video_size "$CAM_SIZE" -framerate "$CAM_FPS" \
+    -use_wallclock_as_timestamps 1 -i "$CAM" -c copy -copyts "$OUT/webcam.mkv" 2>>"$LOG" &
+  PIDS+=($!)
+else log "WARN: no webcam at $CAM"; fi
+
+cat > "$OUT/meta.json" <<EOF
+{"session": "$SESSION", "t_start_epoch": $T0, "duration_s": $DUR, "chanspec": "$CH", "router_mac": "$MAC",
+ "rx": {"firstrx": {"pi": "Pi 4B", "z_m": 0.30, "lan": "192.168.51.11"}, "secondrx": {"pi": "Pi 5", "z_m": 1.10, "lan": "192.168.52.12"}},
+ "webcam": {"dev": "$CAM", "size": "$CAM_SIZE", "fps": $CAM_FPS, "timestamps": "wallclock (host, chrony)"}}
+EOF
+log "RECORDING ${DUR}s ... (Ctrl-C to stop early)"
+sleep "$DUR" & wait $!
+cleanup
