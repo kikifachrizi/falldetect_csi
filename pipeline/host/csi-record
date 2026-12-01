@@ -1,18 +1,92 @@
 #!/bin/bash
 # csi-record — record CSI from RX1+RX2 (over LAN) + webcam GT video on the host, all into one session folder.
-# usage: csi-record <session_name> [duration_s=60] [chanspec=36/20] [router_mac=58:04:4F:07:E9:7E] [--keep-csi]
-#   e.g. csi-record P1_jatuh_depan_01 30
+# usage: csi-record <session_name> [duration_s|auto] [chanspec=36/20] [router_mac=58:04:4F:07:E9:7E] [--keep-csi] [--strict-rate|--no-rate-gate]
+#   Protocol session format: <CODE>_<SUBJECT>_<REP> (e.g. N4_S01_03 -> auto 16s = PRE 5 + ACT 1 + POST 10)
+#   Custom session format  : uji_100hz 15 -> 15s without PRE/POST cues
 # Output: ~/csi_data/<YYYYmmdd_HHMMSS>_<session>/{firstrx.pcap, secondrx.pcap, webcam.mkv, meta.json, record.log}
-# Nothing is stored on the RX SD cards: tcpdump streams to the host through SSH over the LAN.
-# Clocks: RX1/RX2 sync to the host via chrony (LAN), so pcap and video timestamps share one time base.
 set -u
-SESSION=${1:?session name}; DUR=${2:-60}; CH=${3:-36/20}; MAC=${4:-58:04:4F:07:E9:7E}; KEEP=${5:-}
+
+SESSION=${1:?usage: csi-record <session_name> [duration_s|auto] [chanspec=36/20] [router_mac=58:04:4F:07:E9:7E] [--keep-csi] [--strict-rate|--no-rate-gate]}
+DUR_ARG=${2:-auto}
+CH=${3:-36/20}
+MAC=${4:-58:04:4F:07:E9:7E}
+
+KEEP=""
+STRICT_RATE=${CSI_STRICT_RATE:-0}
+SKIP_RATE_GATE=0
+for arg in "${@:5}"; do
+  case "$arg" in
+    --keep-csi) KEEP="--keep-csi" ;;
+    --strict-rate) STRICT_RATE=1 ;;
+    --no-rate-gate) SKIP_RATE_GATE=1 ;;
+  esac
+done
+
+MIN_RATE=${CSI_MIN_RATE:-90}
+LAPTOP_POS=${CSI_LAPTOP_POS:-"meja luar bilik (dekat jendela, kanan bawah)"}
 RXS=(firstrx secondrx)
 CAM=${CSI_CAM:-/dev/video0}; CAM_SIZE=${CSI_CAM_SIZE:-1280x720}; CAM_FPS=${CSI_CAM_FPS:-30}
+
+# Parse protocol code from <CODE>_<SUBJECT>_<REP>
+CODE_RAW="${SESSION%%_*}"
+CODE_UP="${CODE_RAW^^}"
+SUBJECT=""; REP=""
+if [[ "$SESSION" =~ ^([^_]+)_([^_]+)_([^_]+)$ ]]; then
+  SUBJECT="${BASH_REMATCH[2]}"
+  REP="${BASH_REMATCH[3]}"
+fi
+
+PRE_S=0; ACT_S=0; POST_S=0; DEF_DUR=60
+case "$CODE_UP" in
+  B0|B1)                PRE_S=0; ACT_S=60; POST_S=0;  DEF_DUR=60 ;;
+  B2|B3)                PRE_S=0; ACT_S=30; POST_S=0;  DEF_DUR=30 ;;
+  N1|N2)                PRE_S=5; ACT_S=5;  POST_S=10; DEF_DUR=20 ;;
+  N3|N5|N7|N8B|SF|HN1|HN4) PRE_S=5; ACT_S=3; POST_S=10; DEF_DUR=18 ;;
+  N4|N6|N8A|HN5)        PRE_S=5; ACT_S=1;  POST_S=10; DEF_DUR=16 ;;
+  WF|HN2)               PRE_S=5; ACT_S=4;  POST_S=10; DEF_DUR=19 ;;
+  HN3)                  PRE_S=5; ACT_S=6;  POST_S=10; DEF_DUR=21 ;;
+  *)                    PRE_S=0; ACT_S=0;  POST_S=0;  DEF_DUR=60 ;;
+esac
+
+if [ "$DUR_ARG" = "auto" ] || [ -z "$DUR_ARG" ]; then
+  DUR="$DEF_DUR"
+else
+  DUR="$DUR_ARG"
+fi
+
 OUT="$HOME/csi_data/$(date +%Y%m%d_%H%M%S)_${SESSION}"; mkdir -p "$OUT"; LOG="$OUT/record.log"
 log(){ echo "[$(date +%H:%M:%S.%3N)] $*" | tee -a "$LOG"; }
+
 PIDS=()
+T0=""; T_GO=""; T_POST=""
+RG_PASS="null"; RG_RX1="null"; RG_RX2="null"
+CLEANED=0
+
+count_pcap_pkts(){
+  python3 - "$1" <<'PYEOF' 2>/dev/null || echo 0
+import os, struct, sys
+p = sys.argv[1]
+if not os.path.exists(p) or os.path.getsize(p) < 24:
+    print(0); sys.exit(0)
+n = 0
+with open(p, "rb") as f:
+    gh = f.read(24)
+    endian = "<" if gh[:4] in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1") else ">"
+    while True:
+        ph = f.read(16)
+        if len(ph) < 16: break
+        _, _, incl_len, _ = struct.unpack(endian + "IIII", ph)
+        if incl_len > 65535: break
+        data = f.read(incl_len)
+        if len(data) < incl_len: break
+        n += 1
+print(n)
+PYEOF
+}
+
 cleanup(){
+  [ "$CLEANED" -eq 1 ] && exit 0
+  CLEANED=1
   log "stopping"
   for p in "${PIDS[@]}"; do kill -INT "$p" 2>/dev/null; done
   sleep 2
@@ -22,16 +96,100 @@ cleanup(){
     for rx in "${RXS[@]}"; do ssh -o BatchMode=yes "$rx" 'sudo /usr/local/sbin/csi-off' 2>&1 | grep -v setlocale >>"$LOG" & done; wait
   fi
   T1=$(date +%s.%N)
-  for rx in "${RXS[@]}"; do n=$(tcpdump -r "$OUT/$rx.pcap" 2>/dev/null | wc -l); log "$rx: $n CSI packets ($(du -h "$OUT/$rx.pcap" | cut -f1))"; done
+  for rx in "${RXS[@]}"; do
+    n=$(count_pcap_pkts "$OUT/$rx.pcap")
+    sz=$(du -h "$OUT/$rx.pcap" 2>/dev/null | cut -f1)
+    log "$rx: $n CSI packets ($sz)"
+  done
   [ -f "$OUT/webcam.mkv" ] && log "webcam: $(du -h "$OUT/webcam.mkv" | cut -f1)"
-  python3 - "$OUT/meta.json" "$T1" <<'EOF'
-import json,sys; p=sys.argv[1]; m=json.load(open(p)); m["t_stop_epoch"]=float(sys.argv[2]); json.dump(m,open(p,"w"),indent=2)
-EOF
-  log "saved to $OUT"; exit 0
+
+  # Finalize meta.json with cue timestamps, rate gate, and per-frame-type packet summary
+  python3 - "$OUT/meta.json" "$T1" "${T_GO:-}" "${T_POST:-}" "$RG_PASS" "$RG_RX1" "$RG_RX2" "$MIN_RATE" "$OUT" <<'PYEOF'
+import json, os, struct, sys
+from collections import Counter
+
+meta_path, t1_s, t_go_s, t_post_s, rg_pass, rg_rx1, rg_rx2, min_rate_s, out_dir = sys.argv[1:10]
+m = json.load(open(meta_path))
+t0 = float(m.get("t_start_epoch", 0))
+t1 = float(t1_s)
+m["t_stop_epoch"] = t1
+m["actual_duration_s"] = round(max(0.0, t1 - t0), 3)
+
+cue = {}
+if t_go_s:
+    tg = float(t_go_s)
+    cue["t_go_epoch"] = tg
+    cue["t_go_rel_s"] = round(tg - t0, 3)
+if t_post_s:
+    tp = float(t_post_s)
+    cue["t_post_epoch"] = tp
+    cue["t_post_rel_s"] = round(tp - t0, 3)
+m["cue"] = cue
+
+def parse_opt_float(v):
+    try: return float(v)
+    except: return None
+
+m["rate_gate_2s"] = {
+    "min_hz": float(min_rate_s),
+    "firstrx_hz": parse_opt_float(rg_rx1),
+    "secondrx_hz": parse_opt_float(rg_rx2),
+    "passed": True if rg_pass == "true" else (False if rg_pass == "false" else None)
+}
+
+def summarize_pcap(path):
+    res = {"total_packets": 0, "actual_rate_hz": 0.0, "file_bytes": 0, "by_payload_len": {}, "by_nexmon_src_mac": {}}
+    if not os.path.exists(path):
+        return res
+    res["file_bytes"] = os.path.getsize(path)
+    if res["file_bytes"] < 24:
+        return res
+    by_len = Counter()
+    by_mac = Counter()
+    t_first = None; t_last = None; n = 0
+    with open(path, "rb") as f:
+        gh = f.read(24)
+        magic = gh[:4]
+        endian = "<" if magic in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1") else ">"
+        nano = magic in (b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d")
+        while True:
+            ph = f.read(16)
+            if len(ph) < 16: break
+            ts_sec, ts_sub, incl_len, _ = struct.unpack(endian + "IIII", ph)
+            if incl_len > 65535: break
+            data = f.read(incl_len)
+            if len(data) < incl_len: break
+            ts = ts_sec + ts_sub / (1e9 if nano else 1e6)
+            if t_first is None: t_first = ts
+            t_last = ts
+            n += 1
+            # Ethernet(14) + IPv4(ihl) + UDP(8) -> Nexmon payload (starts with 0x1111 magic, bytes 4..10 = src MAC)
+            if len(data) >= 42:
+                ihl = (data[14] & 0x0F) * 4
+                udp_off = 14 + ihl
+                if len(data) >= udp_off + 8:
+                    payload = data[udp_off + 8:]
+                    by_len[str(len(payload))] += 1
+                    if len(payload) >= 10:
+                        mac_s = ":".join(f"{b:02X}" for b in payload[4:10])
+                        by_mac[mac_s] += 1
+    res["total_packets"] = n
+    span = (t_last - t_first) if (t_first is not None and t_last is not None and t_last > t_first) else max(0.001, t1 - t0)
+    res["actual_rate_hz"] = round(n / span, 2) if n > 0 else 0.0
+    res["by_payload_len"] = dict(by_len.most_common(6))
+    res["by_nexmon_src_mac"] = dict(by_mac.most_common(6))
+    return res
+
+m["packets"] = {rx: summarize_pcap(os.path.join(out_dir, f"{rx}.pcap")) for rx in ("firstrx", "secondrx")}
+json.dump(m, open(meta_path, "w"), indent=2)
+PYEOF
+
+  log "saved to $OUT"
+  exit 0
 }
 trap cleanup INT TERM
 
-log "session=$SESSION dur=${DUR}s chanspec=$CH mac=$MAC"
+log "session=$SESSION code=$CODE_UP dur=${DUR}s (PRE=${PRE_S}s ACT=${ACT_S}s POST=${POST_S}s) chanspec=$CH mac=$MAC"
 for rx in "${RXS[@]}"; do
   ssh -o BatchMode=yes -o ConnectTimeout=5 "$rx" true 2>/dev/null || { log "ERROR: $rx not reachable over LAN"; exit 1; }
   log "$rx clock: $(ssh -o BatchMode=yes "$rx" "chronyc tracking | awk '/System time/{print \$4, \$5, \$6}'" 2>/dev/null)"
@@ -50,11 +208,74 @@ if [ -e "$CAM" ]; then
   PIDS+=($!)
 else log "WARN: no webcam at $CAM"; fi
 
+# Compute 5 GHz center frequency from channel number
+CH_NUM="${CH%%/*}"
+BW_MHZ="${CH##*/}"
+FREQ_GHZ=$(python3 -c "c=int(\"$CH_NUM\"); print(round((5.0 + c*0.005) if c>=36 else (2.407 + c*0.005), 3))" 2>/dev/null || echo 5.18)
+
 cat > "$OUT/meta.json" <<EOF
-{"session": "$SESSION", "t_start_epoch": $T0, "duration_s": $DUR, "chanspec": "$CH", "router_mac": "$MAC",
- "rx": {"firstrx": {"pi": "Pi 4B", "z_m": 0.30, "lan": "192.168.51.11"}, "secondrx": {"pi": "Pi 5", "z_m": 1.10, "lan": "192.168.52.12"}},
- "webcam": {"dev": "$CAM", "size": "$CAM_SIZE", "fps": $CAM_FPS, "timestamps": "wallclock (host, chrony)"}}
+{
+  "session": "$SESSION",
+  "protocol": {"code": "$CODE_UP", "subject": "$SUBJECT", "rep": "$REP", "pre_s": $PRE_S, "act_s": $ACT_S, "post_s": $POST_S},
+  "t_start_epoch": $T0,
+  "duration_s": $DUR,
+  "chanspec": "$CH",
+  "channel": {"chanspec": "$CH", "channel_num": $CH_NUM, "freq_ghz": $FREQ_GHZ, "bw_mhz": $BW_MHZ, "band": "5GHz"},
+  "router_mac": "$MAC",
+  "laptop_pinger": {"device": "Laptop Legion", "position": "$LAPTOP_POS", "target_rate_hz": 100},
+  "rx": {
+    "firstrx": {"pi": "Pi 4B", "z_m": 0.30, "lan": "192.168.51.11"},
+    "secondrx": {"pi": "Pi 5", "z_m": 1.10, "lan": "192.168.52.12"}
+  },
+  "webcam": {"dev": "$CAM", "size": "$CAM_SIZE", "fps": $CAM_FPS, "timestamps": "wallclock (host, chrony)"}
+}
 EOF
+
 log "RECORDING ${DUR}s ... (Ctrl-C to stop early)"
-sleep "$DUR" & wait $!
+ELAPSED=0
+
+# 2-second rate gate check
+if [ "$SKIP_RATE_GATE" -eq 0 ] && [ "$DUR" -ge 4 ]; then
+  sleep 2 & wait $!
+  ELAPSED=2
+  N1=$(count_pcap_pkts "$OUT/firstrx.pcap")
+  N2=$(count_pcap_pkts "$OUT/secondrx.pcap")
+  RG_RX1=$(python3 -c "print(round($N1/2.0, 1))")
+  RG_RX2=$(python3 -c "print(round($N2/2.0, 1))")
+  PASS_CHK=$(python3 -c "print(1 if ($N1/2.0 >= $MIN_RATE and $N2/2.0 >= $MIN_RATE) else 0)")
+  if [ "$PASS_CHK" -eq 1 ]; then
+    RG_PASS="true"
+    log "RATE GATE OK (2s): firstrx=${RG_RX1} Hz, secondrx=${RG_RX2} Hz (>= ${MIN_RATE} Hz)"
+  else
+    RG_PASS="false"
+    log "WARN: RATE GATE LOW (2s): firstrx=${RG_RX1} Hz, secondrx=${RG_RX2} Hz (< ${MIN_RATE} Hz) — cek ping 100 Hz di Laptop Legion!"
+    if [ "$STRICT_RATE" -eq 1 ]; then
+      log "ABORT: --strict-rate aktif, menghentikan rekaman."
+      cleanup
+    fi
+  fi
+fi
+
+# Protocol cue sequence (PRE -> GO! -> POST)
+if [ "$PRE_S" -gt 0 ] && [ "$DUR" -ge "$((PRE_S + 2))" ]; then
+  WAIT_PRE=$((PRE_S - ELAPSED))
+  if [ "$WAIT_PRE" -gt 0 ]; then
+    log "PRE: SIAP POSISI, DIAM (${WAIT_PRE}s tersisa)..."
+    sleep "$WAIT_PRE" & wait $!
+    ELAPSED=$((ELAPSED + WAIT_PRE))
+  fi
+  printf '\a'
+  T_GO=$(date +%s.%N)
+  log ">>> GO! <<< (eksekusi aksi ${ACT_S}s)"
+  if [ "$ACT_S" -gt 0 ] && [ "$((ELAPSED + ACT_S))" -lt "$DUR" ]; then
+    sleep "$ACT_S" & wait $!
+    ELAPSED=$((ELAPSED + ACT_S))
+    printf '\a'
+    T_POST=$(date +%s.%N)
+    log ">>> POST ${POST_S}s — TAHAN POSISI DIAM <<<"
+  fi
+fi
+
+REM=$((DUR - ELAPSED))
+[ "$REM" -gt 0 ] && { sleep "$REM" & wait $!; }
 cleanup
